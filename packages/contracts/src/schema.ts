@@ -202,7 +202,9 @@ export const StudioProjectSchema = z.object({
       videoCodec: z.string().optional(),
       audioCodec: z.string().optional(),
       sampleRate: safeInteger.positive().optional(),
-      channels: safeInteger.positive().optional()
+      channels: safeInteger.positive().optional(),
+      pixelFormat: z.string().optional(),
+      hasAlpha: z.boolean().optional()
     }),
     retiming:z.object({version:z.literal(1),operationId:z.string().uuid(),mode:z.enum(["freeze","reverse","linear-ramp"]),sourceMediaId:id,sourceSha256:z.string().regex(/^[a-f0-9]{64}$/),sourceStartTick:safeInteger.nonnegative(),sourceEndTick:safeInteger.nonnegative(),durationTick:positiveTick,clipSourceInTick:safeInteger.nonnegative(),startRate:z.number().finite().min(.25).max(4),endRate:z.number().finite().min(.25).max(4),freezeAtTick:safeInteger.nonnegative().optional()}).optional(),
     createdAt: z.string(),
@@ -220,7 +222,8 @@ export const StudioProjectSchema = z.object({
     crf: safeInteger.optional(),
     videoBitrate: z.string().optional(),
     audioBitrate: z.string().optional(),
-    faststart: z.boolean().optional()
+    faststart: z.boolean().optional(),
+    alpha: z.boolean().optional()
   })),
   activeSequenceId: id,
   createdAt: z.string(),

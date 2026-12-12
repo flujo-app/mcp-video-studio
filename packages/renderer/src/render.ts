@@ -9,9 +9,10 @@ import path from "node:path";
 import { TICKS_PER_SECOND, availableExportPresets, framesToTicks, ticksPerSample, ticksPerFrame, ticksToFrames, ticksToSeconds, type Clip, type ExportPreset, type MediaAsset, type Sequence, type StudioProject } from "@mcp-video-studio/contracts";
 import { sequenceDependencies, prepareTransitionTimeline, transitionStyle, ProjectStore, validateProject, sequenceDuration, sha256File, readJson, writeJson, confinedPath, StudioException } from "@mcp-video-studio/core";
 import { renderAnimation,ANIMATION_RENDERER_VERSION } from "@mcp-video-studio/animation";
-import { readCubeLut, runChecked, requireFfmpegFilters, filterScriptOption, ffmpegArtifact, mediaPath, probeMedia, type StudioConfig } from "@mcp-video-studio/media";
+import { alphaDecoderArgs, readCubeLut, runChecked, requireFfmpegFilters, filterScriptOption, ffmpegArtifact, mediaPath, probeMedia, type StudioConfig } from "@mcp-video-studio/media";
 import { audioParameterVariants, maskedVariantGraph } from "./audio-ranges.js";
 import { audioAutomationFilters } from "./automation.js";
+import { backdropKeyGraph, backdropKeyOptionsFromEffect, detectBackdropColor, parseColor, resolveBackdropKey, type ResolvedBackdropKey } from "./alpha.js";
 import { atempoChain, audioEffectFilters, clipTransformFilters, videoEffectFilters } from "./filters.js";
 
 export interface RenderOptions {
@@ -182,11 +183,11 @@ async function buildInputs(project: StudioProject, sequence: Sequence, store: Pr
       const media = mediaById(project, clip.source.mediaId);
       const source = mediaPath(store, media);
       // Independent demuxers prevent a trimmed video stream from ending the clip's audio input.
-      if(streams.video!==false&&(media.probe.hasVideo||media.kind==="image"))inputs.push({args:media.kind==="image"?["-loop","1","-an","-i",source]:["-an","-i",source],clip,media,inputIndex:index++,path:source,streams:"video"});
+      if(streams.video!==false&&(media.probe.hasVideo||media.kind==="image"))inputs.push({args:[...(media.kind==="image"?["-loop","1"]:[]),"-an",...alphaDecoderArgs(media.probe),"-i",source],clip,media,inputIndex:index++,path:source,streams:"video"});
       if(streams.audio!==false&&media.probe.hasAudio)inputs.push({args:["-vn","-i",source],clip,media,inputIndex:index++,path:source,streams:"audio"});
     } else if(clip.source.type==="sequence"){
       if(!streams.scratch)throw new StudioException("NESTED_RENDER_CONTEXT","Nested rendering requires its parent scratch directory.","runtime");
-      const preset=project.exportPresets.find(preset=>preset.container==="mkv"&&preset.videoCodec==="ffv1"&&preset.audioCodec==="flac");
+      const preset=project.exportPresets.find(preset=>preset.container==="mkv"&&preset.videoCodec==="ffv1"&&preset.audioCodec==="flac"&&!preset.alpha);
       if(!preset)throw new StudioException("NESTED_RENDER_PRESET","Add an FFV1/FLAC Matroska preset to render nested sequences.","input");
       const rendered=path.join(streams.scratch,"nested-"+randomUUID()+".mkv");
       const result=await renderSequence(store,config,{sequenceId:clip.source.sequenceId,presetId:preset.id,outputPath:rendered,expectedRevision:project.revision,projectSnapshot:project,...(signal?{signal}:{})});
@@ -213,6 +214,24 @@ async function buildInputs(project: StudioProject, sequence: Sequence, store: Pr
   return inputs;
 }
 
+function backdropKeyId(clipId:string,effectId:string):string{return clipId+"/"+effectId;}
+/** Resolves every enabled `backdropKey` effect to a concrete colour; `auto` reads the clip's first frame corners. */
+async function resolveBackdropKeys(inputs: InputSpec[], config: StudioConfig, signal?: AbortSignal): Promise<Map<string, ResolvedBackdropKey>> {
+  const keys = new Map<string, ResolvedBackdropKey>();
+  for (const input of inputs.filter((candidate) => candidate.streams !== "audio")) {
+    for (const effect of input.clip.effects.filter((item) => item.enabled && item.type === "backdropKey")) {
+      const id = backdropKeyId(input.clip.id, effect.id);
+      if (keys.has(id)) continue;
+      const options = backdropKeyOptionsFromEffect(effect);
+      if (options.color.toLowerCase() !== "auto") { keys.set(id, resolveBackdropKey(parseColor(options.color), options)); continue; }
+      if (!input.path) throw new StudioException("BACKDROP_COLOR_REQUIRED", "Automatic backdrop detection reads a media, animation or nested sequence clip. Choose a backdrop colour for this clip.", "input", { clipId: input.clip.id, effectId: effect.id });
+      const detected = await detectBackdropColor(input.path, config, { atTick: input.clip.sourceInTick, ...(input.media ? { probe: input.media.probe } : {}), signal });
+      keys.set(id, resolveBackdropKey(detected.rgb, options));
+    }
+  }
+  return keys;
+}
+
 function fadeFilters(sequence:Sequence,clip:Clip):string[]{
  const incoming=sequence.transitions.find(transition=>transition.toClipId===clip.id&&transitionStyle(transition.type)!=="cut");
  if(!incoming)return[];
@@ -223,7 +242,7 @@ function fadeFilters(sequence:Sequence,clip:Clip):string[]{
 }
 
 
-function buildFilterGraph(project: StudioProject, sequence: Sequence, inputs: InputSpec[], captionFiles: Map<string, string>, maxWidth?: number, defaultFontFile?: string, pass: {video?:boolean;audio?:boolean;range?:{startTick:number;endTick:number};cachedVideoInput?:number;cachedAudioInput?:number;captionFonts?:Map<string,string>;lutFiles?:Map<string,string>} = {}): { graph: string; videoLabel: string; audioLabel: string; durationTick: number; frameCount: number } {
+function buildFilterGraph(project: StudioProject, sequence: Sequence, inputs: InputSpec[], captionFiles: Map<string, string>, maxWidth?: number, defaultFontFile?: string, pass: {video?:boolean;audio?:boolean;range?:{startTick:number;endTick:number};cachedVideoInput?:number;cachedAudioInput?:number;captionFonts?:Map<string,string>;lutFiles?:Map<string,string>;alpha?:boolean;outputPixelFormat?:string;backdropKeys?:Map<string,ResolvedBackdropKey>} = {}): { graph: string; videoLabel: string; audioLabel: string; durationTick: number; frameCount: number } {
   const durationTick = pass.range?pass.range.endTick-pass.range.startTick:sequenceDuration(sequence);
   if (durationTick <= 0) throw new StudioException("EMPTY_SEQUENCE", "The sequence has no renderable duration.", "input");
   const frameCount = ticksToFrames(durationTick, project.settings.fps, "ceil");
@@ -232,9 +251,13 @@ function buildFilterGraph(project: StudioProject, sequence: Sequence, inputs: In
   const fps = `${project.settings.fps.numerator}/${project.settings.fps.denominator}`;
   const { width, height } = project.settings.raster;
   const statements:string[]=[];
+  // See-through exports composite over transparency instead of the project background.
+  const alpha=pass.alpha===true;
   let videoLabel = "base0";
   if(pass.video!==false){
-  statements.push(`color=c=${ffmpegColor(project.settings.background)}:s=${width}x${height}:r=${fps}:d=${durationSeconds},format=rgba,settb=expr=${project.settings.fps.denominator}/${project.settings.fps.numerator},setpts=N${pass.range ? "+"+ticksToFrames(pass.range.startTick,project.settings.fps) : ""}[base0]`);
+  // Every generated canvas shares the timeline frame clock, including inside a cached range.
+  const canvasClock=`settb=expr=${project.settings.fps.denominator}/${project.settings.fps.numerator},setpts=N${pass.range ? "+"+ticksToFrames(pass.range.startTick,project.settings.fps) : ""}`;
+  statements.push(`color=c=${alpha?"black@0":ffmpegColor(project.settings.background)}:s=${width}x${height}:r=${fps}:d=${durationSeconds},format=rgba,${canvasClock}[base0]`);
   const visual = inputs.filter(input=>input.streams!=="audio").filter(input => !sequence.tracks.find(track => track.id === input.clip.trackId)?.hidden).filter((input) => input.clip.source.type === "color" || input.media?.probe.hasVideo || input.media?.kind === "image" || input.clip.source.type === "animation")
     .sort((a, b) => {
       const trackA = sequence.tracks.find((track) => track.id === a.clip.trackId)?.order ?? 0;
@@ -253,29 +276,62 @@ function buildFilterGraph(project: StudioProject, sequence: Sequence, inputs: In
     const sourceEnd=ticksToSeconds(clip.sourceInTick+Math.round((finishTick-clip.startTick)*rate))+sourceFrameSeconds;
     const start = ticksToSeconds(clip.startTick);
     const transform = clipTransformFilters(clip, project.settings.raster);
-    const filters = [
+    const timing = [
       `trim=start=${sourceStart}:end=${sourceEnd}`,
       `setpts=(PTS-${ticksToSeconds(clip.sourceInTick)}/TB)/${rate}+${start}/TB`,
       `fps=${fps}`,
-      "trim=start_pts="+ticksToFrames(startTick,project.settings.fps)+":end_pts="+ticksToFrames(finishTick,project.settings.fps),
+      "trim=start_pts="+ticksToFrames(startTick,project.settings.fps)+":end_pts="+ticksToFrames(finishTick,project.settings.fps)
+    ];
+    const finishing = [
       ...transform.filters,
       ...videoEffectFilters(clip.effects,pass.lutFiles,"vmask"+visualIndex),
       ...fadeFilters(sequence, clip)
     ];
     const clipLabel = `vclip${visualIndex}`;
-    statements.push(`[${input.inputIndex}:v]${filters.join(",")}[${clipLabel}]`);
+    // Backdrop removal works on the clip's own pixels, before scaling or padding blend edges together.
+    const keys = clip.effects.filter((effect) => effect.enabled && effect.type === "backdropKey").map((effect) => {
+      const key = pass.backdropKeys?.get(backdropKeyId(clip.id, effect.id));
+      if (!key) throw new StudioException("BACKDROP_KEY_UNRESOLVED", "Backdrop removal was not prepared for this clip.", "runtime", { clipId: clip.id, effectId: effect.id });
+      return { id: effect.id, key };
+    });
+    if (keys.length) {
+      let label = `vtimed${visualIndex}`;
+      statements.push(`[${input.inputIndex}:v]${timing.join(",")}[${label}]`);
+      keys.forEach(({ key }, keyIndex) => {
+        const next = `vkeyed${visualIndex}_${keyIndex}`;
+        statements.push(...backdropKeyGraph(label, next, key, `bk${visualIndex}_${keyIndex}`));
+        label = next;
+      });
+      statements.push(`[${label}]${finishing.join(",")}[${clipLabel}]`);
+    } else {
+      statements.push(`[${input.inputIndex}:v]${[...timing, ...finishing].join(",")}[${clipLabel}]`);
+    }
     const next = `base${visualIndex + 1}`;
     if(clip.blendMode==="normal"){
-    statements.push(`[${videoLabel}][${clipLabel}]overlay=x=${transform.x}:y=${transform.y}:eof_action=pass:shortest=0[${next}]`);
-    }else{
+    statements.push(`[${videoLabel}][${clipLabel}]overlay=x=${transform.x}:y=${transform.y}:eof_action=pass:shortest=0${alpha?":format=rgb":""}[${next}]`);
+    }else if(!alpha){
       const tag="blend"+visualIndex;
-      statements.push("color=c=black@0:s="+width+"x"+height+":r="+fps+":d="+durationSeconds+",format=rgba["+tag+"empty]");
+      statements.push("color=c=black@0:s="+width+"x"+height+":r="+fps+":d="+durationSeconds+",format=rgba,"+canvasClock+"["+tag+"empty]");
       statements.push("["+tag+"empty]["+clipLabel+"]overlay=x="+transform.x+":y="+transform.y+":eof_action=pass:shortest=0:format=auto,format=rgba,split["+tag+"rgb]["+tag+"alpha]");
       statements.push("["+tag+"alpha]alphaextract,format=gbrp["+tag+"mask]");
       statements.push("["+tag+"rgb]format=gbrp["+tag+"foreground]");
       statements.push("["+videoLabel+"]format=gbrp,split["+tag+"original]["+tag+"under]");
       statements.push("["+tag+"under]["+tag+"foreground]blend=all_mode="+clip.blendMode+"["+tag+"result]");
       statements.push("["+tag+"original]["+tag+"result]["+tag+"mask]maskedmerge=planes=7["+next+"]");
+    }else{
+      // Over transparency the blend result is mixed with the clip by the backdrop's own coverage, then composited normally.
+      const tag="blend"+visualIndex;
+      statements.push("color=c=black@0:s="+width+"x"+height+":r="+fps+":d="+durationSeconds+",format=rgba,"+canvasClock+"["+tag+"empty]");
+      statements.push("["+tag+"empty]["+clipLabel+"]overlay=x="+transform.x+":y="+transform.y+":eof_action=pass:shortest=0:format=auto,format=rgba,split["+tag+"rgb]["+tag+"alpha]");
+      statements.push("["+tag+"alpha]alphaextract["+tag+"clipalpha]");
+      statements.push("["+tag+"rgb]format=gbrp,split["+tag+"foreground]["+tag+"plain]");
+      statements.push("["+videoLabel+"]format=rgba,split=3["+tag+"basergb]["+tag+"basecoverage]["+tag+"baseover]");
+      statements.push("["+tag+"basecoverage]alphaextract,format=gbrp["+tag+"basemask]");
+      statements.push("["+tag+"basergb]format=gbrp["+tag+"under]");
+      statements.push("["+tag+"under]["+tag+"foreground]blend=all_mode="+clip.blendMode+"["+tag+"result]");
+      statements.push("["+tag+"plain]["+tag+"result]["+tag+"basemask]maskedmerge=planes=7["+tag+"mixed]");
+      statements.push("["+tag+"mixed]["+tag+"clipalpha]alphamerge,format=rgba["+tag+"source]");
+      statements.push("["+tag+"baseover]["+tag+"source]overlay=x=0:y=0:eof_action=pass:shortest=0:format=rgb["+next+"]");
     }
     videoLabel = next;
   });
@@ -375,10 +431,10 @@ function buildFilterGraph(project: StudioProject, sequence: Sequence, inputs: In
   if(pass.video!==false){
   const outputWidth = maxWidth && width > maxWidth ? Math.max(2, Math.floor(maxWidth / 2) * 2) : width;
   const outputHeight = outputWidth !== width ? Math.max(2, Math.round(height * outputWidth / width / 2) * 2) : height;
-  statements.push(`[${videoLabel}]${outputWidth !== width ? `scale=${outputWidth}:${outputHeight}:flags=lanczos,` : ""}format=yuv420p${pass.range?",settb=expr="+project.settings.fps.denominator+"/"+project.settings.fps.numerator+",trim=start_pts="+ticksToFrames(pass.range.startTick,project.settings.fps)+":end_pts="+ticksToFrames(pass.range.endTick,project.settings.fps)+",setpts=PTS-STARTPTS":""},trim=end_frame=${frameCount}[vout]`);
+  statements.push(`[${videoLabel}]${outputWidth !== width ? `scale=${outputWidth}:${outputHeight}:flags=lanczos,` : ""}format=${pass.outputPixelFormat??"yuv420p"}${pass.range?",settb=expr="+project.settings.fps.denominator+"/"+project.settings.fps.numerator+",trim=start_pts="+ticksToFrames(pass.range.startTick,project.settings.fps)+":end_pts="+ticksToFrames(pass.range.endTick,project.settings.fps)+",setpts=PTS-STARTPTS":""},trim=end_frame=${frameCount}[vout]`);
   }
   if(pass.cachedAudioInput!==undefined)statements.push("["+pass.cachedAudioInput+":a]asetpts=N/SR/TB[aout]");
-  if(pass.cachedVideoInput!==undefined)statements.push("["+pass.cachedVideoInput+":v]setpts=N/("+fps+"*TB),trim=end_frame="+frameCount+"[vout]");
+  if(pass.cachedVideoInput!==undefined)statements.push("["+pass.cachedVideoInput+":v]setpts=N/("+fps+"*TB),trim=end_frame="+frameCount+(pass.outputPixelFormat?",format="+pass.outputPixelFormat:"")+"[vout]");
   return { graph: statements.join(";\n"), videoLabel: "vout", audioLabel: "aout", durationTick: framesToTicks(frameCount, project.settings.fps), frameCount };
 }
 
@@ -421,7 +477,7 @@ function nestedFingerprint(project:StudioProject,clips:Clip[],mediaHashes:Map<st
  return{captionFonts:project.sequences.filter(sequence=>sequences.has(sequence.id)).flatMap(sequence=>sequence.captions.map(caption=>({id:caption.id,hash:mediaHashes.get("caption-font:"+caption.id)}))),sequences:project.sequences.filter(sequence=>sequences.has(sequence.id)),media:[...media].map(id=>({id,sha256:mediaHashes.get(id)})),animations:project.animations.filter(animation=>animations.has(animation.id))};
 }
 interface CachedRange{startTick:number;endTick:number;renderKey:string;cacheHit:boolean}
-async function videoRanges(project:StudioProject,sequence:Sequence,store:ProjectStore,config:StudioConfig,options:RenderOptions,scratch:string,captionFiles:Map<string,string>,mediaHashes:Map<string,string>,captionFonts:Map<string,string>,lutFiles:Map<string,string>){
+async function videoRanges(project:StudioProject,sequence:Sequence,store:ProjectStore,config:StudioConfig,options:RenderOptions,scratch:string,captionFiles:Map<string,string>,mediaHashes:Map<string,string>,captionFonts:Map<string,string>,lutFiles:Map<string,string>,alpha=false){
  const totalFrames=ticksToFrames(sequenceDuration(sequence),project.settings.fps,"ceil");
  const rangeFrames=Math.max(options.videoRangeFrames??Math.max(1,Math.round(10*project.settings.fps.numerator/project.settings.fps.denominator)),Math.ceil(totalFrames/3600));
  const ranges:CachedRange[]=[],list:string[]=[];
@@ -443,14 +499,15 @@ async function videoRanges(project:StudioProject,sequence:Sequence,store:Project
    settings:{raster:project.settings.raster,fps:project.settings.fps,background:project.settings.background,colorSpace:project.settings.colorSpace},
    media:[...mediaIds].map(id=>({id,hash:mediaHashes.get(id)})),
    animations:project.animations.filter(animation=>animationIds.has(animation.id)),
-   output:{maxWidth:options.maxWidth??null,defaultFontFile:config.defaultFontFile??null},renderer:16,videoEffectsVersion:VIDEO_EFFECTS_VERSION,animationRenderer:ANIMATION_RENDERER_VERSION
+   output:{maxWidth:options.maxWidth??null,defaultFontFile:config.defaultFontFile??null},...(alpha?{alpha:true}:{}),renderer:17,videoEffectsVersion:VIDEO_EFFECTS_VERSION,animationRenderer:ANIMATION_RENDERER_VERSION
   });
   const cached=confinedPath(store.root,path.join(store.root,"cache","renders","video-"+key+".mkv"));
   let hit=false;
   try{const [meta,hash]=await Promise.all([readJson<{sha256:string;bytes:number}>(confinedPath(store.root,cached+".json")),sha256File(cached)]);hit=hash.bytes>0&&hash.sha256===meta.sha256&&hash.bytes===meta.bytes;}catch{}
   if(!hit){
    const inputs=await buildInputs(project,rangeSequence,store,config,options.signal,options.onProgress,{audio:false,scratch});
-   const compiled=buildFilterGraph(project,rangeSequence,inputs,captionFiles,options.maxWidth,config.defaultFontFile,{audio:false,range:{startTick,endTick},captionFonts,lutFiles});
+   const backdropKeys=await resolveBackdropKeys(inputs,config,options.signal);
+   const compiled=buildFilterGraph(project,rangeSequence,inputs,captionFiles,options.maxWidth,config.defaultFontFile,{audio:false,range:{startTick,endTick},captionFonts,lutFiles,backdropKeys,...(alpha?{alpha:true,outputPixelFormat:"yuva444p"}:{})});
    const graphPath=path.join(scratch,"range-"+ranges.length+".txt");await writeFile(graphPath,compiled.graph,"utf8");
    await ffmpegArtifact(config,[...inputs.flatMap(input=>input.args),await filterScriptOption(config.ffmpegPath),graphPath,"-map","["+compiled.videoLabel+"]","-frames:v",String(compiled.frameCount),"-c:v","ffv1","-level","3","-an"],cached,{signal:options.signal,timeoutMs:60*60_000});
    await writeJson(cached+".json",await sha256File(cached));
@@ -484,6 +541,8 @@ export async function renderSequence(store: ProjectStore, config: StudioConfig, 
   const frameCount=range.frameCount,outputDurationTick=range.endTick-range.startTick;
   if(imageSequence){pngFrameName(frameCount);if(options.maxWidth!==undefined)throw new StudioException("PNG_EXPORT_RASTER","PNG sequence exports use the project raster.","input");}
   if(gif&&project.settings.fps.numerator/project.settings.fps.denominator>100)throw new StudioException("GIF_FRAME_RATE","GIF timing supports at most 100 frames per second.","input");
+  const alpha=preset.alpha===true;
+  if(alpha&&!(preset.container==="webm"&&preset.videoCodec==="libvpx-vp9"||preset.container==="mkv"&&preset.videoCodec==="ffv1"))throw new StudioException("ALPHA_EXPORT_FORMAT","See-through exports need VP9 in WebM or FFV1 in Matroska.","input",{presetId:preset.id});
   const encoder=audioOnly?null:await selectExportEncoder(config.ffmpegPath,preset.videoCodec??"libx264",options.encoder);
   const pngProbe={durationTick:outputDurationTick,formatName:"png-sequence-zip",hasVideo:true,hasAudio:false,width:project.settings.raster.width,height:project.settings.raster.height,frameRate:project.settings.fps,videoCodec:"png"};
   const artifact=imageSequence?{type:"png-sequence-zip",manifest:"manifest.json",framePattern:"frame-%08d.png",frameCount,audioIncluded:false}:null;
@@ -516,7 +575,7 @@ export async function renderSequence(store: ProjectStore, config: StudioConfig, 
     animations: project.animations.filter((animation) => animationIds.has(animation.id)),
     encodingVersion:2,exportRange:range,encoder,
     output: { videoRangeFrames:options.videoRangeFrames??null, maxWidth: options.maxWidth ?? null, crf: options.crf ?? null, encoderPreset: options.encoderPreset ?? null, defaultFontFile: config.defaultFontFile ?? null },
-    renderer: 16,videoEffectsVersion:VIDEO_EFFECTS_VERSION,animationRenderer:ANIMATION_RENDERER_VERSION
+    renderer: 17,videoEffectsVersion:VIDEO_EFFECTS_VERSION,animationRenderer:ANIMATION_RENDERER_VERSION
   });
   const cachePath = confinedPath(store.root,path.join(store.root,"cache","renders",renderKey+"."+preset.container));
   options.onProgress?.(0.02, "Checking render cache");
@@ -547,13 +606,15 @@ export async function renderSequence(store: ProjectStore, config: StudioConfig, 
       await writeFile(textPath, caption.text, "utf8");
       captionFiles.set(caption.id, textPath);
     }));
+    const outputPixelFormat=alpha?(preset.videoCodec==="ffv1"?"yuva444p":"yuva420p"):undefined;
     const useRanges=!audioOnly&&options.videoRangeFrames!==0&&(options.videoRangeFrames!==undefined||ticksToSeconds(durationTick)>30||sequence.clips.filter(clip=>visualClip(project,sequence,clip)).length>32);
     const lutFiles=new Map<string,string>();for(const [id,content]of lutContents){const file=path.join(scratch,"lut-"+lutFiles.size+".cube");await writeFile(file,content);lutFiles.set(id,file);}
-    const cachedVideo=useRanges?await videoRanges(project,sequence,store,config,options,scratch,captionFiles,mediaHashes,captionFonts,lutFiles):undefined;
+    const cachedVideo=useRanges?await videoRanges(project,sequence,store,config,options,scratch,captionFiles,mediaHashes,captionFonts,lutFiles,alpha):undefined;
     const cachedAudio=cachedVideo&&hasAudio?await continuousAudio(project,sequence,store,config,options,scratch,mediaHashes):undefined;
     const inputSequence=cachedVideo?{...sequence,clips:[]}:audioOnly?{...sequence,clips:sequence.clips.filter(clip=>audibleClip(project,clip))}:sequence;
     const inputs=await buildInputs(project,inputSequence,store,config,options.signal,options.onProgress,{video:!audioOnly,audio:hasAudio,scratch});
-    const compiled = buildFilterGraph(project,sequence,inputs,captionFiles,options.maxWidth,config.defaultFontFile,{captionFonts,lutFiles,video:!audioOnly&&!cachedVideo,audio:hasAudio&&!cachedAudio,...(cachedVideo?{cachedVideoInput:inputs.length}:{}),...(cachedAudio?{cachedAudioInput:inputs.length+1}:{})});
+    const backdropKeys=await resolveBackdropKeys(inputs,config,options.signal);
+    const compiled = buildFilterGraph(project,sequence,inputs,captionFiles,options.maxWidth,config.defaultFontFile,{captionFonts,lutFiles,backdropKeys,...(outputPixelFormat?{alpha,outputPixelFormat}:{}),video:!audioOnly&&!cachedVideo,audio:hasAudio&&!cachedAudio,...(cachedVideo?{cachedVideoInput:inputs.length}:{}),...(cachedAudio?{cachedAudioInput:inputs.length+1}:{})});
     const graphPath = path.join(scratch, "filter-complex.txt");
     const trims=exportRangeFilters(range),fps=project.settings.fps.numerator+"/"+project.settings.fps.denominator;
     let graph=compiled.graph;
@@ -564,7 +625,9 @@ export async function renderSequence(store: ProjectStore, config: StudioConfig, 
     const inputArgs=[...inputs.flatMap(input=>input.args),...(cachedVideo?.args??[]),...(cachedAudio?.args??[])];
     const args=[
       ...inputArgs,await filterScriptOption(config.ffmpegPath),graphPath,
-      ...(!audioOnly?["-map",gif?"[exportgif]":"[exportvideo]","-r",fps,"-fps_mode","cfr",...encoderArguments(encoder!.selected,{...(options.crf!==undefined||preset.crf!==undefined?{crf:options.crf??preset.crf!}:{}),...(options.encoderPreset?{preset:options.encoderPreset}:{}),...(preset.videoBitrate?{videoBitrate:preset.videoBitrate}:{})})]:[]),
+      ...(!audioOnly?["-map",gif?"[exportgif]":"[exportvideo]","-r",fps,"-fps_mode","cfr",...encoderArguments(encoder!.selected,{...(options.crf!==undefined||preset.crf!==undefined?{crf:options.crf??preset.crf!}:{}),...(options.encoderPreset?{preset:options.encoderPreset}:{}),...(preset.videoBitrate?{videoBitrate:preset.videoBitrate}:{})}),
+        // VP9 keeps transparency in a side stream; alt-ref frames are not supported with it.
+        ...(alpha&&encoder!.selected==="libvpx-vp9"?["-auto-alt-ref","0","-metadata:s:v:0","alpha_mode=1"]:[])]:[]),
       ...(hasAudio?["-map","[exportaudio]","-c:a",preset.audioCodec??"aac",...(preset.audioBitrate?["-b:a",preset.audioBitrate]:[])]:["-an"]),
       "-t",String(range.durationSeconds),
       // Use exact Studio ticks for fractional frames and audio sample boundaries in the movie clock.
@@ -587,6 +650,7 @@ export async function renderSequence(store: ProjectStore, config: StudioConfig, 
     options.onProgress?.(0.97, "Verifying output");
     const [probe, hash] = await Promise.all([imageSequence?Promise.resolve(pngProbe):probeMedia(stagedOutput, config, options.signal), sha256File(stagedOutput,options.signal)]);
     if(probe.hasAudio!==hasAudio||!audioOnly&&!probe.hasVideo||Math.abs(probe.durationTick-outputDurationTick)>Math.max(ticksPerFrame(project.settings.fps),ticksPerSample(project.settings.sampleRate)))throw new StudioException("INVALID_RENDER_OUTPUT","Rendered streams or duration do not match the requested export.","runtime");
+    if(alpha&&!("hasAlpha" in probe&&probe.hasAlpha))throw new StudioException("INVALID_RENDER_OUTPUT","The see-through export lost its transparency. The previous export was preserved.","runtime",{pixelFormat:"pixelFormat" in probe?probe.pixelFormat??null:null});
     if(!audioOnly&&!gif&&(!probe.frameRate||probe.frameRate.numerator*project.settings.fps.denominator!==project.settings.fps.numerator*probe.frameRate.denominator))throw new StudioException("INVALID_RENDER_FRAME_RATE","Encoded frame rate differs from the project. The previous export was preserved.","runtime",{expected:project.settings.fps,observed:probe.frameRate});
     await verifySources();
     await publishFile(stagedOutput, cachePath);

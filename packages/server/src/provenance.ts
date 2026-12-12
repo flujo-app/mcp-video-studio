@@ -197,7 +197,8 @@ function samePath(a: string, b: string) {
     ? a.toLowerCase() === b.toLowerCase()
     : a === b;
 }
-async function outputFor(
+/** Project exports stay in its exports folder, never replace a source asset, and resolve through real paths. */
+export async function outputFor(
   store: ProjectStore,
   project: StudioProject,
   requested: string,

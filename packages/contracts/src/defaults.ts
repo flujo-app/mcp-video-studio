@@ -25,7 +25,9 @@ export const DEFAULT_EXPORT_PRESETS: ExportPreset[] = [
   { id: "web-hevc", name: "HEVC / AAC", container: "mp4", videoCodec: "libx265", audioCodec: "aac", crf: 23, audioBitrate: "192k", faststart: true },
   { id: "animated-gif", name: "Animated GIF (no audio)", container: "gif", videoCodec: "gif" },
   { id: "png-sequence", name: "PNG image sequence ZIP (no audio)", container: "zip", videoCodec: "png" },
-  { id: "archive-ffv1", name: "Lossless FFV1", container: "mkv", videoCodec: "ffv1", audioCodec: "flac" }
+  { id: "archive-ffv1", name: "Lossless FFV1", container: "mkv", videoCodec: "ffv1", audioCodec: "flac" },
+  { id: "web-vp9-alpha", name: "See-through WebM (VP9 alpha)", container: "webm", videoCodec: "libvpx-vp9", audioCodec: "libopus", crf: 30, audioBitrate: "128k", alpha: true },
+  { id: "archive-ffv1-alpha", name: "Lossless FFV1 with transparency", container: "mkv", videoCodec: "ffv1", audioCodec: "flac", alpha: true }
 ];
 
 /** Existing projects can select new built-ins without rewriting their saved custom presets. */

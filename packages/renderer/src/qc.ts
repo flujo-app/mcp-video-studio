@@ -1,9 +1,10 @@
 import {measureCaptionLayout} from "./caption-layout.js";
 import { open,stat } from "node:fs/promises";
 import path from "node:path";
-import { ticksToFrames,ticksPerSample,ticksToSeconds,secondsToTicks,type Sequence,type StudioProject } from "@mcp-video-studio/contracts";
+import { framesToTicks,ticksToFrames,ticksPerSample,ticksToSeconds,secondsToTicks,type MediaProbe,type Sequence,type StudioProject } from "@mcp-video-studio/contracts";
 import { ProjectStore, sequenceDuration, sha256File } from "@mcp-video-studio/core";
-import { probeMedia, mediaPath, runChecked, type StudioConfig } from "@mcp-video-studio/media";
+import { alphaDecoderArgs, probeMedia, mediaPath, runChecked, verifyDecode, type StudioConfig } from "@mcp-video-studio/media";
+import { analysisSize, consecutiveDifferences, frameDifference, maxCornerAlpha, median, opaqueShare, readRgbaFrames, transparentShare } from "./alpha.js";
 
 export interface QcCheck {
   id: string;
@@ -54,6 +55,103 @@ async function loudness(filePath: string, config: StudioConfig, signal?: AbortSi
   return { integratedLufs: finite(parsed.input_i), truePeakDbtp: finite(parsed.input_tp), lra: finite(parsed.input_lra) };
 }
 
+/** Corners may keep a little compression noise but must read as clear (≈6% opacity at most). */
+export const CORNER_ALPHA_LIMIT = 16;
+/** At most this many frames are decoded for transparency statistics; longer files are sampled evenly. */
+const ALPHA_QC_MAX_FRAMES = 1500;
+/** A loop seam up to this many ordinary frame steps plays without a visible jump. */
+const SEAM_RATIO = 2.5;
+
+function percentile(values: number[], share: number): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(share * (sorted.length - 1)))]!;
+}
+
+export interface AlphaQcResult {
+  passed: boolean;
+  checks: QcCheck[];
+  /** Decoded frame count (exact unless the file was sampled). */
+  frameCount: number;
+  sampled: boolean;
+  seam?: { seam: number; typicalStep: number; ratio: number };
+}
+
+/**
+ * Checks that a file really keeps a see-through background: an alpha channel is present and
+ * decodes, the corners are clear in every analysed frame, and something solid remains. With
+ * `loop`, also checks that the last frame flows into the first like an ordinary frame step.
+ */
+export async function alphaQc(filePath: string, config: StudioConfig, options: { loop?: boolean | undefined; probe?: MediaProbe; signal?: AbortSignal | undefined } = {}): Promise<AlphaQcResult> {
+  const probe = options.probe ?? await probeMedia(filePath, config, options.signal);
+  const checks: QcCheck[] = [];
+  if (!probe.hasVideo) {
+    checks.push({ id: "alpha.channel", status: "FAIL", severity: "error", message: "The file has no video stream.", observed: { formatName: probe.formatName } });
+    return { passed: false, checks, frameCount: 0, sampled: false };
+  }
+  const estimated = probe.frameRate ? ticksToFrames(probe.durationTick, probe.frameRate, "round") : 0;
+  const step = estimated > ALPHA_QC_MAX_FRAMES ? Math.ceil(estimated / ALPHA_QC_MAX_FRAMES) : 1;
+  const size = analysisSize(probe);
+  const { frames } = await readRgbaFrames(config, filePath, {
+    ...size, inputArgs: alphaDecoderArgs(probe), signal: options.signal,
+    ...(step > 1 ? { filters: [`select='not(mod(n,${step}))'`] } : {})
+  });
+  const decodedTransparency = frames.some((frame) => transparentShare(frame) > 0);
+  checks.push({
+    id: "alpha.channel", status: probe.hasAlpha && decodedTransparency ? "PASS" : "FAIL", severity: "error",
+    expected: { alpha: true }, observed: { videoCodec: probe.videoCodec, pixelFormat: probe.pixelFormat, flaggedAlpha: probe.hasAlpha ?? false, decodedTransparency },
+    message: "The video carries an alpha channel that decodes to see-through pixels."
+  });
+  let worstCorner = 0;
+  let worstFrame = 0;
+  frames.forEach((frame, index) => {
+    const value = maxCornerAlpha(frame, size.width, size.height);
+    if (value > worstCorner) { worstCorner = value; worstFrame = index * step; }
+  });
+  checks.push({
+    id: "alpha.corners", status: frames.length && worstCorner <= CORNER_ALPHA_LIMIT ? "PASS" : "FAIL", severity: "error",
+    expected: { maxCornerAlpha: CORNER_ALPHA_LIMIT }, observed: { maxCornerAlpha: worstCorner, worstFrame, framesChecked: frames.length },
+    message: "The four corners are see-through in every checked frame."
+  });
+  const solid = Math.max(0, ...frames.map((frame) => opaqueShare(frame)));
+  checks.push({
+    id: "alpha.subject", status: solid > 0.001 ? "PASS" : "WARN", severity: "warning",
+    observed: { largestSolidShare: Number(solid.toFixed(4)) }, message: "Some of the picture stays solid (the subject was not removed)."
+  });
+  let seam: AlphaQcResult["seam"];
+  if (options.loop) {
+    if (step > 1 || frames.length < 3) {
+      checks.push({ id: "loop.seam", status: "WARN", severity: "warning", observed: { framesChecked: frames.length, sampled: step > 1 }, message: "The clip is too long or too short to measure the loop seam." });
+    } else {
+      const steps = consecutiveDifferences(frames);
+      const typicalStep = median(steps);
+      const largeStep = percentile(steps, 0.95);
+      const value = frameDifference(frames.at(-1)!, frames[0]!);
+      // A cross-fade spreads the jump over several frames, so the wrap may be as big as the larger steps inside the loop.
+      const limit = Math.max(SEAM_RATIO * typicalStep, 1.25 * largeStep, 1e-3);
+      seam = { seam: Number(value.toFixed(5)), typicalStep: Number(typicalStep.toFixed(5)), ratio: Number((typicalStep > 0 ? value / typicalStep : 0).toFixed(3)) };
+      checks.push({
+        id: "loop.seam", status: value <= limit ? "PASS" : "FAIL", severity: "error",
+        expected: { maxSeam: Number(limit.toFixed(5)) }, observed: seam,
+        message: "The last frame flows into the first no harder than an ordinary frame step."
+      });
+    }
+  }
+  return { passed: checks.every((check) => check.status !== "FAIL"), checks, frameCount: step === 1 ? frames.length : estimated, sampled: step > 1, ...(seam ? { seam } : {}) };
+}
+
+export async function runAlphaQc(filePath: string, config: StudioConfig, options: { loop?: boolean | undefined; signal?: AbortSignal | undefined } = {}): Promise<Record<string, unknown>> {
+  const [probe, hash] = await Promise.all([probeMedia(filePath, config, options.signal), sha256File(filePath)]);
+  const decode = await verifyDecode(filePath, config, options.signal);
+  const result = await alphaQc(filePath, config, { ...options, probe });
+  const checks: QcCheck[] = [{ id: "decode", status: "PASS", severity: "error", message: "Full decode completed.", observed: decode }, ...result.checks];
+  return {
+    success: true, passed: checks.every((check) => check.status !== "FAIL"), path: path.resolve(filePath), sha256: hash.sha256, bytes: hash.bytes,
+    frameCount: result.frameCount, ...(probe.frameRate ? { frameRate: probe.frameRate, durationTick: framesToTicks(result.frameCount, probe.frameRate) } : {}),
+    checks
+  };
+}
+
 export interface DetectorRange{checkId:"video.black"|"video.freeze"|"audio.silence";start:number;end:number}
 export function detectorRanges(log:string,duration:number):DetectorRange[]{
  const result:DetectorRange[]=[];
@@ -89,6 +187,7 @@ export async function runQc(store:ProjectStore,sequenceId:string,filePath:string
  const [decoded,faststart,levels,hash]=await Promise.all([
   analyze(filePath,config,probe.hasVideo,probe.hasAudio,signal),checkFaststart(filePath),
   probe.hasAudio?loudness(filePath,config,signal):Promise.resolve({} as Record<string,number>),sha256File(filePath)]);
+ const alpha=probe.hasVideo&&probe.hasAlpha?await alphaQc(filePath,config,{probe,signal}):undefined;
  const expectedFrames=ticksToFrames(sequenceDuration(sequence),project.settings.fps,"ceil");
  const frames=[...decoded.stdout.matchAll(/(?:^|\n)frame=\s*(\d+)/g)];
  const actualFrames=frames.length?Number(frames.at(-1)![1]):undefined;
@@ -101,6 +200,7 @@ export async function runQc(store:ProjectStore,sequenceId:string,filePath:string
  if(probe.hasAudio)checks.push(
   {id:"audio.loudness",status:Number.isFinite(levels["integratedLufs"])&&levels["integratedLufs"]!>=-18&&levels["integratedLufs"]!<=-14?"PASS":"WARN",severity:"warning",expected:{integratedLufs:"-18 to -14"},observed:levels,message:"Integrated loudness is in the review range."},
   {id:"audio.true_peak",status:Number.isFinite(levels["truePeakDbtp"])&&levels["truePeakDbtp"]!<=-1?"PASS":"WARN",severity:"warning",expected:{maxDbtp:-1},observed:levels,message:"True peak is below the review ceiling."});
+ checks.push(...(alpha?.checks??[]));
  if(probe.hasVideo){
   const layout=await measureCaptionLayout(store,project,sequence,config,signal);
   for(const measured of layout.measurements)checks.push({id:"caption.layout:"+measured.captionId,checkId:measured.overflow?"caption.overflow":"caption.safe_area",status:measured.overflow?"FAIL":measured.outsideSafeArea?"WARN":"PASS",severity:measured.overflow?"error":"warning",startTick:measured.startTick,endTick:measured.endTick,clipIds:[],captionIds:[measured.captionId],observed:{...measured},message:measured.overflow?"Caption extends beyond the export raster.":measured.outsideSafeArea?"Caption extends beyond the 5% title-safe guide.":"Caption fits the raster and 5% title-safe guide."});

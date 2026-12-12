@@ -1,4 +1,4 @@
-import {preserveEffectAlpha} from "./alpha.js";
+import {parseColor,preserveEffectAlpha} from "./alpha.js";
 import {maskFilters} from "./masks.js";
 export const VIDEO_EFFECTS_VERSION=3;
 import {escapeFilterValue} from "@mcp-video-studio/media";
@@ -15,6 +15,11 @@ function color(value:unknown):string{
  if(typeof value!=="string"||!/^(?:#[0-9a-f]{6}(?:[0-9a-f]{2})?|0x[0-9a-f]{6}(?:[0-9a-f]{2})?|[a-z]{1,24})$/i.test(value))throw new StudioException("INVALID_EFFECT_COLOR","Use a hexadecimal or named color; filter expressions are not accepted.","input");
  return value.replace(/^#/,"0x");
 }
+function backdropKeyParameters(p:Record<string,unknown>):void{
+ if(p.color!==undefined&&(typeof p.color!=="string"||p.color.trim().toLowerCase()!=="auto"&&!parseColor(p.color)))throw new StudioException("INVALID_EFFECT_COLOR","Use auto or a hexadecimal or basic named backdrop color.","input");
+ if(p.method!==undefined&&!["auto","chroma","color"].includes(p.method as string))throw new StudioException("INVALID_EFFECT_PARAMETER","Backdrop method must be auto, chroma or color.","input");
+ bounded(p.tolerance,.15,.01,1);bounded(p.softness,.08,0,1);bounded(p.despill,1,0,1);
+}
 export function atempoChain(rate:number):string[]{
  if(!Number.isFinite(rate)||rate<=0)throw new RangeError("Audio tempo rate must be positive.");
  const filters:string[]=[];let value=rate;
@@ -28,6 +33,7 @@ export function videoEffectFilters(effects:EffectInstance[],lutFiles:Map<string,
   const p=effect.parameters;
   switch(effect.type){
    case "mask":break; // Clip visibility is evaluated after color processing.
+   case "backdropKey":backdropKeyParameters(p);break; // The renderer keys the clip's own pixels before transforms.
    case "lut3d":{const file=typeof p.mediaId==="string"?lutFiles.get(p.mediaId):undefined;if(!file||![undefined,"tetrahedral","trilinear"].includes(p.interpolation as string|undefined))throw new StudioException("INVALID_LUT_EFFECT","Select an imported managed LUT and supported interpolation.","input");result.push("lut3d=file='"+escapeFilterValue(file)+"':interp="+(p.interpolation??"tetrahedral"));break;}
    case "color":result.push("eq=brightness="+bounded(p.brightness,0,-1,1)+":contrast="+bounded(p.contrast,1,0,10)+":saturation="+bounded(p.saturation,1,0,3));break;
    case "brightness":result.push("eq=brightness="+bounded(p.value,0,-1,1));break;

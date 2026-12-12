@@ -21,3 +21,12 @@ it("rejects filter injection, unknown effects, unbounded stacks and invalid nume
  expect(()=>audioEffectFilters([{...effect,type:"highpass",parameters:{frequency:"100,amovie=/etc/passwd"}}])).toThrow("finite number");
  expect(()=>audioEffectFilters(Array(2).fill({...effect,type:"loudness",parameters:{}}))).toThrow("one loudness");
 });
+
+it("validates backdrop removal parameters and leaves keying to the renderer",()=>{
+ const key={id:"key",type:"backdropKey",enabled:true,version:1,parameters:{color:"auto",method:"chroma",tolerance:.2,softness:.1,despill:.5}};
+ expect(videoEffectFilters([key])).toEqual([]);
+ expect(videoEffectFilters([{...key,parameters:{color:"#00b140"}}])).toEqual([]);
+ expect(()=>videoEffectFilters([{...key,parameters:{color:"green;movie=/etc/passwd"}}])).toThrow("Unsupported colour");
+ expect(()=>videoEffectFilters([{...key,parameters:{method:"luma"}}])).toThrow("auto, chroma or color");
+ expect(()=>videoEffectFilters([{...key,parameters:{tolerance:2}}])).toThrow("finite number");
+});

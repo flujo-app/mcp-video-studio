@@ -8,11 +8,13 @@ Export through the Studio **Export** tab or MCP `render_sequence`. Call `get_exp
 | `web-hevc` | MP4 | AAC | HEVC, CRF 23, hvc1 tag |
 | `web-vp9` | WebM | Opus | VP9, CRF 30 |
 | `archive-ffv1` | Matroska | FLAC | Lossless FFV1 |
+| `web-vp9-alpha` | WebM | Opus | VP9 with transparency (`yuva420p`, `ALPHA_MODE=1`), CRF 30 |
+| `archive-ffv1-alpha` | Matroska | FLAC | Lossless FFV1 with transparency (`yuva444p`) |
 | `audio-wav` | WAV | 24-bit PCM | Completed audio mix |
 | `animated-gif` | GIF | None | Per-frame palette; infinite loop |
 | `png-sequence` | ZIP | None | Numbered PNG frames plus manifest |
 
-All video exports use the project raster and rational frame rate. The program preview remains H.264 for browser playback; HEVC playback support depends on the viewing application. PNG is lossless relative to the renderer's completed video frames, which already include the project's compositing and color conversion.
+See-through presets composite the sequence over transparency instead of the project background. They require VP9 in WebM or FFV1 in Matroska; the export is rejected before publication if the encoded file has no alpha channel. Range-cached video keeps alpha in its lossless intermediates. Clips in another blend mode are blended with what lies beneath in proportion to its coverage and then composited normally, so empty areas stay transparent. All video exports use the project raster and rational frame rate. The program preview remains H.264 for browser playback; HEVC playback support depends on the viewing application. PNG is lossless relative to the renderer's completed video frames, which already include the project's compositing and color conversion.
 
 ## Range exports
 
