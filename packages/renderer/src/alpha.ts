@@ -159,7 +159,7 @@ export async function readRgbaFrames(config: StudioConfig, inputPath: string, op
   const rawPath = path.join(config.scratchDir, `frames-${randomUUID()}.rgba`);
   try {
     await runChecked(config.ffmpegPath, [
-      "-hide_banner", "-v", "error", "-y", ...(options.inputArgs ?? []), "-i", path.resolve(inputPath), "-map", "0:v:0", "-an",
+      "-hide_banner", "-v", "error", "-y", ...(options.inputArgs ?? []), "-protocol_whitelist", "file,pipe,data", "-i", path.resolve(inputPath), "-map", "0:v:0", "-an",
       "-vf", [...(options.filters ?? []), `scale=${options.width}:${options.height}:flags=area`, "format=rgba"].join(","),
       ...(options.maxFrames ? ["-frames:v", String(options.maxFrames)] : []),
       "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", rawPath
@@ -278,4 +278,14 @@ export async function detectBackdropColor(inputPath: string, config: StudioConfi
     alreadyTransparent: corners.every((corner) => corner.alpha <= 16),
     corners: corners.map((corner) => ({ position: corner.position, color: colorHex(corner.rgb) })), atTick
   };
+}
+
+/** Preserve alpha independently of color-space conversions in RGB-only effects. */
+export function preserveEffectAlpha(filters:string[],prefix:string,options:{key?:boolean;alphaFilters?:string[]}={}):string[]{
+ if(!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(prefix))throw new Error("Invalid internal effect label.");
+ const prior=prefix+"prior",color=prefix+"color",alpha=prefix+"alpha",rgb=prefix+"rgb";
+ const geometry=options.alphaFilters?.length?","+options.alphaFilters.join(","):"";
+ const start=`format=rgba,split=2[${prior}][${color}];[${prior}]alphaextract${geometry}[${alpha}];[${color}]${filters.join(",")},format=rgba`;
+ if(!options.key)return[start+`[${rgb}];[${rgb}][${alpha}]alphamerge`];
+ return[start+`,split=2[${rgb}][${prefix}key];[${prefix}key]alphaextract[${prefix}coverage];[${alpha}][${prefix}coverage]blend=all_expr='round(A*B/255)'[${prefix}combined];[${rgb}][${prefix}combined]alphamerge`];
 }

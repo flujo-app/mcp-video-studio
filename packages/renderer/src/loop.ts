@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { framesToTicks, ticksToFrames, ticksToSeconds, type MediaProbe, type Rational } from "@mcp-video-studio/contracts";
 import { sha256File, StudioException } from "@mcp-video-studio/core";
-import { alphaDecoderArgs, ffmpegArtifact, probeMedia, type StudioConfig } from "@mcp-video-studio/media";
+import { alphaDecoderArgs, ffmpegArtifact, filterScriptOption, probeMedia, type StudioConfig } from "@mcp-video-studio/media";
 import {
   analysisSize,
   backdropKeyGraph,
@@ -224,7 +224,7 @@ export async function exportAlphaLoop(config: StudioConfig, options: AlphaLoopOp
     await writeFile(graphPath, statements.join(";\n"), "utf8");
     const intermediate = path.join(scratch, "loop.mkv");
     progress(0.2, "Removing backdrop and joining the loop");
-    await ffmpegArtifact(config, [...decoderArgs, "-i", path.resolve(options.inputPath), "-filter_complex_script", graphPath, "-map", "[out]", "-an", "-fps_mode", "passthrough", "-c:v", "ffv1", "-pix_fmt", "bgra"], intermediate, { signal, timeoutMs: 12 * 60 * 60_000 });
+    await ffmpegArtifact(config, [...decoderArgs, "-i", path.resolve(options.inputPath), await filterScriptOption(config.ffmpegPath), graphPath, "-map", "[out]", "-an", "-fps_mode", "passthrough", "-c:v", "ffv1", "-pix_fmt", "bgra"], intermediate, { signal, timeoutMs: 12 * 60 * 60_000 });
 
     progress(0.55, "Encoding see-through WebM");
     const crf = Math.round(Math.min(63, Math.max(4, options.crf ?? 30)));
@@ -296,7 +296,7 @@ export async function exportAlphaStill(config: StudioConfig, options: AlphaStill
     await writeFile(graphPath, statements.join(";\n"), "utf8");
     await ffmpegArtifact(config, [
       ...(seekSeconds > 0 ? ["-ss", String(seekSeconds)] : []), ...alphaDecoderArgs(probe), "-i", path.resolve(options.inputPath),
-      "-filter_complex_script", graphPath, "-map", "[out]", "-frames:v", "1", "-update", "1", "-c:v", "png", "-pix_fmt", "rgba"
+      await filterScriptOption(config.ffmpegPath), graphPath, "-map", "[out]", "-frames:v", "1", "-update", "1", "-c:v", "png", "-pix_fmt", "rgba"
     ], options.outputPath, { signal: options.signal, timeoutMs: 10 * 60_000 });
     const size = analysisSize(probe);
     const { frames } = await readRgbaFrames(config, options.outputPath, { ...size, signal: options.signal });

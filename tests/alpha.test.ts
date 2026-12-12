@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createDefaultProject, exportPresetsFor } from "@mcp-video-studio/contracts";
+import { availableExportPresets, createDefaultProject } from "@mcp-video-studio/contracts";
 import { alphaDecoderArgs, streamHasAlpha } from "@mcp-video-studio/media";
 import {
   backdropKeyGraph,
@@ -128,6 +128,6 @@ describe("transparency statistics", () => {
     const project = createDefaultProject("Presets");
     expect(project.exportPresets.find((preset) => preset.id === "web-vp9-alpha")).toMatchObject({ container: "webm", videoCodec: "libvpx-vp9", alpha: true });
     const older = { exportPresets: project.exportPresets.filter((preset) => !preset.alpha) };
-    expect(exportPresetsFor(older).map((preset) => preset.id)).toEqual(["web-h264-1080p", "archive-ffv1", "web-vp9-alpha", "archive-ffv1-alpha"]);
+    expect(availableExportPresets(older).map((preset) => preset.id)).toEqual([...older.exportPresets.map((preset) => preset.id), "web-vp9-alpha", "archive-ffv1-alpha"]);
   });
 });

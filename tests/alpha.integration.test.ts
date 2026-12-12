@@ -12,6 +12,7 @@ import {
   maxCornerAlpha,
   opaqueShare,
   readRgbaFrames,
+  renderSequence,
   runQc
 } from "@mcp-video-studio/renderer";
 import { StudioRuntime } from "../packages/server/src/runtime.js";
@@ -193,7 +194,78 @@ describe("see-through loop export", () => {
       expectSeeThroughSubject(await decodeAll(config, looped), (index) => index >= 32);
     } finally { await rm(root, { recursive: true, force: true }); }
   }, 180_000);
+  integration("keeps transparency identical through range-cached renders, blend modes and protected outputs", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mcp-video-studio-alpha-"));
+    try {
+      const config = loadConfig({ ...process.env, VIDEO_STUDIO_DATA_DIR: root, VIDEO_STUDIO_PROJECTS_DIR: path.join(root, "projects"), VIDEO_STUDIO_SCRATCH_DIR: path.join(root, "scratch") });
+      const runtime = new StudioRuntime(config);
+      await runtime.initialize();
+      const source = path.join(root, "dancer.mp4");
+      await greenScreenClip(config, source, 48, "8+2*n");
+      const created = await runtime.createProject("Alpha ranges") as { projectPath: string; project: StudioProject };
+      const store = runtime.store(created.projectPath);
+      await store.replace(0, (project) => { project.settings.raster = { width: 160, height: 120 }; project.settings.fps = fps; }, { sequences: [], tracks: [], clips: [], media: [], animations: [], generatedArtifacts: [] });
+      const imported = await runtime.import({ projectPath: created.projectPath, filePath: source, expectedRevision: 1 }) as { project: StudioProject; asset: { media: { id: string } } };
+      const sequence = imported.project.sequences[0]!;
+      const track = sequence.tracks.find((item) => item.type === "video")!;
+      const dancer = defaultClip(track.id, { type: "media", mediaId: imported.asset.media.id }, "Dancer", framesToTicks(48, fps));
+      dancer.effects = [{ id: "key-1", type: "backdropKey", enabled: true, version: 1, parameters: { color: "auto" } }];
+      const keyed = await runtime.apply(created.projectPath, imported.project.revision, [{ type: "clip.add", sequenceId: sequence.id, clip: dancer, mode: "overwrite" }]) as { project: StudioProject };
+      const added = await runtime.addTrack(created.projectPath, keyed.project.revision, sequence.id, "video", "Tint") as { project: StudioProject };
+      const tintTrack = added.project.sequences[0]!.tracks.find((item) => item.name === "Tint")!;
+      // A 40x30 blue box in the middle, screened over whatever lies beneath it.
+      const tint = defaultClip(tintTrack.id, { type: "color", color: "#2040ff" }, "Tint", framesToTicks(48, fps));
+      tint.blendMode = "screen";
+      tint.transform.scale = [0.25, 0.25];
+      await runtime.apply(created.projectPath, added.project.revision, [{ type: "clip.add", sequenceId: sequence.id, clip: tint, mode: "overwrite" }]);
+
+      const whole = path.join(root, "whole.mkv");
+      const ranged = path.join(root, "ranged.mkv");
+      await renderSequence(store, config, { sequenceId: sequence.id, presetId: "archive-ffv1-alpha", outputPath: whole, videoRangeFrames: 0 });
+      const rangedResult = await renderSequence(store, config, { sequenceId: sequence.id, presetId: "archive-ffv1-alpha", outputPath: ranged, videoRangeFrames: 12 }) as { videoRanges: unknown[] };
+      expect(rangedResult.videoRanges).toHaveLength(4);
+      const wholeFrames = await decodeAll(config, whole);
+      const rangedFrames = await decodeAll(config, ranged);
+      expect(wholeFrames.probe.hasAlpha).toBe(true);
+      expect(rangedFrames.probe.hasAlpha).toBe(true);
+      expect(rangedFrames.frames).toHaveLength(48);
+      expectSameFrames(rangedFrames.frames, wholeFrames.frames);
+
+      const pixel = (frame: Uint8Array, x: number, y: number) => Array.from(frame.subarray((y * 160 + x) * 4, (y * 160 + x) * 4 + 4));
+      const near = (actual: number[], expected: number[]) => actual.forEach((value, channel) => expect(Math.abs(value - expected[channel]!)).toBeLessThanOrEqual(12));
+      for (const frame of wholeFrames.frames) expect(maxCornerAlpha(frame, 160, 120)).toBeLessThanOrEqual(16);
+      // Over transparency the screened box keeps its own colour and stays solid.
+      near(pixel(wholeFrames.frames[0]!, 66, 50), [0x20, 0x40, 0xff, 255]);
+      // Over the orange subject (frame 30 covers x 68-108) it is screened: 1-(1-a)(1-b) per channel.
+      near(pixel(wholeFrames.frames[30]!, 80, 60), [255, 155, 255, 255]);
+      // Outside the box the keyed subject is unchanged and the backdrop is gone.
+      near(pixel(wholeFrames.frames[30]!, 104, 78), [255, 122, 0, 255]);
+      expect(pixel(wholeFrames.frames[30]!, 20, 100)[3]).toBeLessThanOrEqual(16);
+
+      // A project's see-through outputs follow the export rules: exports folder only, sources protected.
+      await expect(runtime.alphaLoop({ projectPath: created.projectPath, sequenceId: sequence.id, outputPath: path.join(created.projectPath, "loop.webm") })).rejects.toMatchObject({ studio: { code: "PROTECTED_EXPORT_PATH" } });
+      // The opaque export of the same blend timeline is just as identical between whole and cached ranges.
+      const opaqueWhole = path.join(root, "opaque-whole.mkv");
+      const opaqueRanged = path.join(root, "opaque-ranged.mkv");
+      await renderSequence(store, config, { sequenceId: sequence.id, presetId: "archive-ffv1", outputPath: opaqueWhole, videoRangeFrames: 0 });
+      await renderSequence(store, config, { sequenceId: sequence.id, presetId: "archive-ffv1", outputPath: opaqueRanged, videoRangeFrames: 12 });
+      const opaque = await decodeAll(config, opaqueWhole);
+      expect(opaque.probe.hasAlpha ?? false).toBe(false);
+      expectSameFrames((await decodeAll(config, opaqueRanged)).frames, opaque.frames);
+      near(pixel(opaque.frames[30]!, 80, 60), [255, 155, 255, 255]);
+
+      const still = path.join(root, "still.png");
+      await exportAlphaStill(config, { inputPath: source, outputPath: still, atTick: 0 });
+      await expect(runtime.alphaStill({ filePath: still, outputPath: still, atTick: 0 })).rejects.toMatchObject({ studio: { code: "SOURCE_OUTPUT_OVERWRITE" } });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }, 180_000);
 });
+
+function expectSameFrames(actual: Uint8Array[], expected: Uint8Array[]): void {
+  expect(actual).toHaveLength(expected.length);
+  const differing = actual.flatMap((frame, index) => Buffer.compare(Buffer.from(frame), Buffer.from(expected[index]!)) === 0 ? [] : [index]);
+  expect(differing).toEqual([]);
+}
 
 async function waitForJob(runtime: StudioRuntime, id: string) {
   const deadline = Date.now() + 150_000;
